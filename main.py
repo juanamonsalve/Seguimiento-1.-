@@ -1,14 +1,15 @@
-# Importación de Librerías
-# Pin: Para controlar los pines GPIO 
-# time: Para manejar pausas y medir el tiempo
-# random: Para generar números aleatorios
 from machine import Pin
+import machine # Módulo necesario para el acceso a registros
 import time, random
 
-# Configuración de Hardware, salidas: leds y buzzer, j1 y j2: botones jugadores.
+# Configuración de Hardware
 PINES = {'salidas': [12, 13, 14, 15], 'j1': [25, 26, 27, 32], 'j2': [19, 21, 22, 23], 'inicio': 16, 'modo': 17}
-# Se configuran como pines de SALIDA (Pin.OUT).
-ESTIMULOS = [Pin(p, Pin.OUT) for p in PINES['salidas']]
+# Configuración para registros
+GPIO_OUT_W1TS_REG = 0x3FF44008 #para encender 
+GPIO_OUT_W1TC_REG = 0x3FF4400C #para apagarD
+MASCARAS_ESTIMULOS = [(1 << p) for p in PINES['salidas']]
+for p in PINES['salidas']: Pin(p, Pin.OUT) # Inicializa los pines como salida
+
 BOTONES = {
     "Jugador1": [Pin(p, Pin.IN, Pin.PULL_DOWN) for p in PINES['j1']],
     "Jugador2": [Pin(p, Pin.IN, Pin.PULL_DOWN) for p in PINES['j2']],
@@ -16,114 +17,106 @@ BOTONES = {
     "modo": Pin(PINES['modo'], Pin.IN, Pin.PULL_DOWN)
 }
 
-# --- Control de Modo de Juego ---
-simon_dice_modo = False  # Variable que indica el modo actual (Simón Dice o Reflejos)
-cambio_modo_pendiente = False  # Bandera que indica si hay un cambio de modo pendiente
-ultimo_tiempo_interrupcion = 0  # Para evitar rebotes en la interrupción
+# Control de Juego y Estados Globales
+simon_dice_modo = False
+cambio_modo_pendiente = False
+juego_detenido = False
+ultimo_tiempo_interrupcion = 0
 
-# Función que se ejecuta cuando se presiona el botón para cambiar de modo
+# Interrupciones
 def isr_modo(pin):
     global simon_dice_modo, cambio_modo_pendiente, ultimo_tiempo_interrupcion
     tiempo_actual = time.ticks_ms()
-    if tiempo_actual - ultimo_tiempo_interrupcion > 300:  # Ignorar interrupciones repetidas por rebotes
-        simon_dice_modo = not simon_dice_modo  # Cambiar entre modo "Simón Dice" y "Reflejos"
-        cambio_modo_pendiente = True  # Indicar que se ha solicitado un cambio de modo
-        ultimo_tiempo_interrupcion = tiempo_actual  # Actualizar el tiempo de la última interrupción
-# Asignamos la interrupción al pin de "modo"
+    if tiempo_actual - ultimo_tiempo_interrupcion > 300:
+        simon_dice_modo = not simon_dice_modo
+        cambio_modo_pendiente = True
+        ultimo_tiempo_interrupcion = tiempo_actual
+
+def isr_inicio_parada(pin):
+    global juego_detenido
+    juego_detenido = True
+
 BOTONES["modo"].irq(trigger=Pin.IRQ_RISING, handler=isr_modo)
 
-# --- Funciones de Ayuda ---
+# Funciones de Ayuda (con Registros)
+def activar_estimulo(idx, estado):
+    mascara = MASCARAS_ESTIMULOS[idx]
+    machine.mem32[GPIO_OUT_W1TS_REG if estado else GPIO_OUT_W1TC_REG] = mascara
 
-# Función para activar un estímulo (LED o Buzzer) en un índice específico
-def activar_estimulo(idx, state): 
-    ESTIMULOS[idx].value(state)
+def apagar_estimulos():
+    machine.mem32[GPIO_OUT_W1TC_REG] = sum(MASCARAS_ESTIMULOS)
 
-# Función para apagar todos los estímulos (LEDs o Buzzer)
-def apagar_estimulos(): 
-    [p.off() for p in ESTIMULOS]
-
-# Función para esperar que un jugador presione un botón
 def esperar_pulsacion(jugador):
-    clave_jugador = f"Jugador{jugador}"
-    botones_jugador = BOTONES[clave_jugador]
-    while any(b.value() for b in botones_jugador): time.sleep_ms(10)  # Espera a que los botones se liberen
+    botones_jugador = BOTONES[f"Jugador{jugador}"]
+    while any(b.value() for b in botones_jugador): time.sleep_ms(10)
     while True:
+        if juego_detenido: return None
         for i, b in enumerate(botones_jugador):
-            if b.value():  # Si el botón está presionado
-                time.sleep_ms(20)  # Antirebote
-                if b.value():  # Verificar que el botón sigue presionado
-                    while b.value(): pass  # Esperar a que el botón se suelte
-                    return i  # Devolver el índice del botón presionado
+            if b.value():
+                time.sleep_ms(20)
+                if b.value():
+                    while b.value(): pass
+                    return i
 
-# --- Lógica de Juegos ---
-
-# Juego de Reflejos
+# Lógica de Juego
 def juego_reflejos(jugadores):
-    puntuaciones, ronda = {1: 0, 2: 0}, 1  # Inicializar puntuaciones y ronda
-    while True:
-        if simon_dice_modo:  # Si se cambió el modo a Simón Dice, salir del juego
-            print("\nModo cambiado.")
-            break
-        apagar_estimulos()  # Apagar todos los estímulos
+    puntuaciones, ronda = {1: 0, 2: 0}, 1
+    while not (simon_dice_modo or juego_detenido):
+        apagar_estimulos()
         print(f"\n--- Ronda {ronda} ---")
-        time.sleep(random.uniform(1, 4))  # Espera aleatoria antes de mostrar el estímulo
+        time.sleep(random.uniform(1, 4))
+        if simon_dice_modo or juego_detenido: break
         
-        estimulo_idx = random.randint(0, 3)  # Elegir un estímulo aleatorio
-        activar_estimulo(estimulo_idx, 1)  # Activar el estímulo (encender el LED o buzzer)
-        t0 = time.ticks_ms()  # Registrar el tiempo de inicio del estímulo
+        estimulo_idx = random.randint(0, 3)
+        activar_estimulo(estimulo_idx, 1)
+        t0 = time.ticks_ms()
         time.sleep(0.2)
-        activar_estimulo(estimulo_idx, 0)  # Apagar el estímulo
-
+        activar_estimulo(estimulo_idx, 0)
+        
         primer_jugador = None
-        while primer_jugador is None:  # Espera hasta que un jugador presione un botón
-            if simon_dice_modo: break  # Si el modo cambia, terminar el juego
+        while primer_jugador is None:
+            if simon_dice_modo or juego_detenido: break
             for p_num, p_key in enumerate(["Jugador1", "Jugador2"][:jugadores], 1):
                 for i, btn in enumerate(BOTONES[p_key]):
-                    if btn.value():  # Si el botón está presionado
+                    if btn.value():
                         primer_jugador = {'jugador': p_num, 'boton': i, 'tiempo': time.ticks_diff(time.ticks_ms(), t0)}
                         break
-                if primer_jugador: break  # Salir del ciclo si ya se ha registrado el jugador
-
-        if primer_jugador is None: continue  # Si no hay jugador que presione, continuar con la siguiente ronda
+                if primer_jugador: break
         
-        acierto = primer_jugador['boton'] == estimulo_idx  # Verificar si el jugador presionó el botón correcto
-        puntuaciones[primer_jugador['jugador']] += 1 if acierto else -1  # Sumar o restar puntos
+        if primer_jugador is None: continue
+        
+        acierto = primer_jugador['boton'] == estimulo_idx
+        puntuaciones[primer_jugador['jugador']] += 1 if acierto else -1
         print(f"J{primer_jugador['jugador']} {'acertó' if acierto else 'erró'}! T: {primer_jugador['tiempo']}ms. Puntos: {puntuaciones[1]}" + (f"|J2:{puntuaciones[2]}" if jugadores == 2 else ""))
-        
-        clave_jugador = f"Jugador{primer_jugador['jugador']}"
-        while BOTONES[clave_jugador][primer_jugador['boton']].value(): pass  # Esperar a que el jugador suelte el botón
-        
-        ronda += 1  # Pasar a la siguiente ronda
+        while BOTONES[f"Jugador{primer_jugador['jugador']}"][primer_jugador['boton']].value(): pass
+        ronda += 1
+    print("\n--- Juego Terminado / Detenido ---")
 
-# --- Juego Simón Dice ---
 def simon_dice(jugadores):
-    secuencia, ronda = [], 1  # Inicializar la secuencia de estímulos y la ronda
-    while True:
-        if not simon_dice_modo:  # Si se cambia el modo a Reflejos, salir del juego
-            print("\nModo cambiado.")
-            break
-        secuencia.append(random.randint(0, 3))  # Agregar un nuevo estímulo aleatorio a la secuencia
+    secuencia, ronda = [], 1
+    while not (not simon_dice_modo or juego_detenido):
+        secuencia.append(random.randint(0,3))
         print(f"\nObserva (Ronda {ronda})...")
-        time.sleep(1)  # Tiempo para que el jugador observe la secuencia
-
-        # Mostrar la secuencia al jugador
+        time.sleep(1)
+        if juego_detenido: break
         for s in secuencia:
-            activar_estimulo(s, 1)
-            time.sleep(0.4)
-            activar_estimulo(s, 0)
-            time.sleep(0.2)
-
-        # Turno de cada jugador para repetir la secuencia
-        for j in range(1, jugadores + 1):
+            activar_estimulo(s, 1); time.sleep(0.4); activar_estimulo(s, 0); time.sleep(0.2)
+        
+        for j in (range(1, jugadores + 1)):
             print(f"\n👉 Turno J{j}")
             for paso_correcto in secuencia:
-                if esperar_pulsacion(j) != paso_correcto:  # Si el jugador no presiona el botón correcto
-                    print(f"❌ ¡Incorrecto! Puntuación: {len(secuencia) - 1}")
-                    return  # Fin del juego si hay error
+                boton_presionado = esperar_pulsacion(j)
+                if boton_presionado is None: break
+                if boton_presionado != paso_correcto:
+                    print(f"❌ ¡Incorrecto! Puntuación: {len(secuencia)-1}")
+                    return
+            if juego_detenido: break
             print(f"✅ ¡Correcto!")
-        ronda += 1  # Pasar a la siguiente ronda
+        if juego_detenido: break
+        ronda += 1
+    print("\n--- Juego Terminado / Detenido ---")
 
-# --- Bucle Principal ---
+# Bucle Principal
 while True:
     if cambio_modo_pendiente:
         print(f"\n--- Modo cambiado a: {'Simón Dice' if simon_dice_modo else 'Reflejos'} ---")
@@ -131,12 +124,22 @@ while True:
         
     print(f"\nListo. Modo: {'Simón Dice' if simon_dice_modo else 'Reflejos'}. Presiona INICIO.")
     
-    while not BOTONES["inicio"].value():  # Esperar que se presione el botón de inicio
+    while not BOTONES["inicio"].value():
         if cambio_modo_pendiente: break
     if cambio_modo_pendiente: continue
         
-    while BOTONES["inicio"].value(): pass  # Esperar a que se suelte el botón de inicio
+    while BOTONES["inicio"].value(): pass
     
     try:
-        jugadores = int(input("Jugadores (1 o 2)?: ") or "1")  # Solicitar número de jugadores
-        (simon_dice if simon_dice_modo else juego_reflejos)(1 if jugadores not in [1, 2] else jugadores
+        jugadores = int(input("Jugadores (1 o 2)?: ") or "1")
+        if jugadores not in [1, 2]: jugadores = 1
+        
+        juego_detenido = False
+        BOTONES["inicio"].irq(trigger=Pin.IRQ_RISING, handler=isr_inicio_parada)
+        
+        (simon_dice if simon_dice_modo else juego_reflejos)(jugadores)
+            
+        BOTONES["inicio"].irq(handler=None)
+        
+    except (ValueError, EOFError):
+        print("\nEntrada inválida.")
